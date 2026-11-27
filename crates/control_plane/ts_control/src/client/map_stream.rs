@@ -3,7 +3,7 @@ use alloc::collections::BTreeMap;
 use bytes::Bytes;
 use futures_util::Stream;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use ts_control_serde::{MapRequest, MapResponse, PingRequest};
+use ts_control_serde::{MapRequest, MapResponse, PingRequest, UserId};
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
 use ts_packet::PacketMut;
 use ts_packetfilter as pf;
@@ -109,134 +109,150 @@ const MAX_MAP_RESPONSE: u32 = 64 << 20;
 /// ahead of it) is a whole one: one that names no peers says the tailnet has none
 /// (control omits an empty `Peers`), so it is a full, empty peer update rather than no
 /// update, and a caller waiting for the peer list is answered.
+///
+/// Each node carries its owner's login. Control sends a user's profile only once, or when it
+/// changes, so the logins seen so far are kept for the nodes of later responses.
 pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
-    futures_util::stream::unfold((reader, true), async |(mut reader, awaiting_netmap)| {
-        let msg_len = reader
-            .read_u32_le()
-            .await
-            .inspect_err(|e| {
-                tracing::error!(error = %e, "could not read netmap length");
-            })
-            .ok()?;
+    let logins: BTreeMap<UserId, String> = BTreeMap::new();
+    futures_util::stream::unfold(
+        (reader, true, logins),
+        async |(mut reader, awaiting_netmap, mut logins)| {
+            let msg_len = reader
+                .read_u32_le()
+                .await
+                .inspect_err(|e| {
+                    tracing::error!(error = %e, "could not read netmap length");
+                })
+                .ok()?;
 
-        if msg_len > MAX_MAP_RESPONSE {
-            tracing::error!(?msg_len, "netmap larger than any control sends");
-            return None;
-        }
-        let mut buf = PacketMut::new(msg_len as usize);
-        tracing::trace!(?msg_len, "reading netmap");
+            if msg_len > MAX_MAP_RESPONSE {
+                tracing::error!(?msg_len, "netmap larger than any control sends");
+                return None;
+            }
+            let mut buf = PacketMut::new(msg_len as usize);
+            tracing::trace!(?msg_len, "reading netmap");
 
-        reader
-            .read_exact(buf.as_mut())
-            .await
-            .inspect_err(|e| {
-                tracing::error!(error = %e, "could not read netmap");
-            })
-            .ok()?;
+            reader
+                .read_exact(buf.as_mut())
+                .await
+                .inspect_err(|e| {
+                    tracing::error!(error = %e, "could not read netmap");
+                })
+                .ok()?;
 
-        let mut map_response: MapResponse = serde_json::from_slice(buf.as_ref())
-            .inspect_err(|e| {
-                tracing::error!(error = %e, "deserializing netmap");
-            })
-            .ok()?;
-        // A keepalive's other fields are to be ignored, its node among them.
-        if map_response.keep_alive == Some(true) {
-            map_response.node = None;
-        }
-
-        tracing::trace!(?msg_len, ?map_response);
-
-        let packetfilter = packet_filter(&map_response);
-        // A keepalive or other partial response ahead of the netmap leaves it awaited.
-        let still_awaiting = awaiting_netmap && map_response.node.is_none();
-
-        fn nonempty<T>(x: &Option<Vec<T>>) -> bool {
-            x.as_ref().is_some_and(|x| !x.is_empty())
-        }
-
-        let peer_update = if let Some(full_map) = map_response.peers {
-            Some(PeerUpdate::Full(full_map.iter().map(Into::into).collect()))
-        } else if nonempty(&map_response.peers_removed)
-            || nonempty(&map_response.peers_changed)
-            || !map_response.peer_seen_change.is_empty()
-            || !map_response.online_change.is_empty()
-            || nonempty(&map_response.peers_changed_patch)
-        {
-            let mut updates: BTreeMap<NodeId, crate::NodeUpdate> = BTreeMap::new();
-            for (id, seen) in map_response.peer_seen_change {
-                let status = if seen {
-                    // Not online, and no timestamp provided by control, so we have to estimate.
-                    NodeStatus::new(Some(false), None)
-                } else {
-                    // We don't know whether the node is online or offline from this field.
-                    NodeStatus::Unknown
-                };
-                updates
-                    .entry(id)
-                    .and_modify(|u| u.status = status)
-                    .or_insert(crate::NodeUpdate {
-                        id,
-                        status,
-                        ..Default::default()
-                    });
+            let mut map_response: MapResponse = serde_json::from_slice(buf.as_ref())
+                .inspect_err(|e| {
+                    tracing::error!(error = %e, "deserializing netmap");
+                })
+                .ok()?;
+            // A keepalive's other fields are to be ignored, its node among them.
+            if map_response.keep_alive == Some(true) {
+                map_response.node = None;
             }
 
-            for (id, online) in map_response.online_change {
-                let status = NodeStatus::new(Some(online), None);
-                updates
-                    .entry(id)
-                    .and_modify(|u| u.status = status)
-                    .or_insert(crate::NodeUpdate {
-                        id,
-                        status,
-                        ..Default::default()
-                    });
+            tracing::trace!(?msg_len, ?map_response);
+
+            for profile in &map_response.user_profiles {
+                logins.insert(profile.id, profile.login_name.to_owned());
+            }
+            let owned = |node: &ts_control_serde::Node<'_>| {
+                let mut node = crate::Node::from(node);
+                node.user_login = logins.get(&node.user_id).cloned();
+                node
+            };
+
+            let packetfilter = packet_filter(&map_response);
+            // A keepalive or other partial response ahead of the netmap leaves it awaited.
+            let still_awaiting = awaiting_netmap && map_response.node.is_none();
+
+            fn nonempty<T>(x: &Option<Vec<T>>) -> bool {
+                x.as_ref().is_some_and(|x| !x.is_empty())
             }
 
-            let mut patches = map_response
-                .peers_changed_patch
-                .unwrap_or_default()
-                .iter()
-                .map(|x| (x.node_id, crate::NodeUpdate::from(x)))
-                .collect();
-            updates.append(&mut patches);
+            let peer_update = if let Some(full_map) = map_response.peers {
+                Some(PeerUpdate::Full(full_map.iter().map(owned).collect()))
+            } else if nonempty(&map_response.peers_removed)
+                || nonempty(&map_response.peers_changed)
+                || !map_response.peer_seen_change.is_empty()
+                || !map_response.online_change.is_empty()
+                || nonempty(&map_response.peers_changed_patch)
+            {
+                let mut updates: BTreeMap<NodeId, crate::NodeUpdate> = BTreeMap::new();
+                for (id, seen) in map_response.peer_seen_change {
+                    let status = if seen {
+                        // Not online, and no timestamp provided by control, so we have to estimate.
+                        NodeStatus::new(Some(false), None)
+                    } else {
+                        // We don't know whether the node is online or offline from this field.
+                        NodeStatus::Unknown
+                    };
+                    updates
+                        .entry(id)
+                        .and_modify(|u| u.status = status)
+                        .or_insert(crate::NodeUpdate {
+                            id,
+                            status,
+                            ..Default::default()
+                        });
+                }
 
-            Some(PeerUpdate::Delta {
-                patch: updates.values().cloned().collect(),
-                remove: map_response.peers_removed.unwrap_or_default(),
-                upsert: map_response
-                    .peers_changed
+                for (id, online) in map_response.online_change {
+                    let status = NodeStatus::new(Some(online), None);
+                    updates
+                        .entry(id)
+                        .and_modify(|u| u.status = status)
+                        .or_insert(crate::NodeUpdate {
+                            id,
+                            status,
+                            ..Default::default()
+                        });
+                }
+
+                let mut patches = map_response
+                    .peers_changed_patch
                     .unwrap_or_default()
                     .iter()
-                    .map(Into::into)
-                    .collect(),
-            })
-        } else if awaiting_netmap && map_response.node.is_some() {
-            Some(PeerUpdate::Full(Vec::new()))
-        } else {
-            None
-        };
+                    .map(|x| (x.node_id, crate::NodeUpdate::from(x)))
+                    .collect();
+                updates.append(&mut patches);
 
-        Some((
-            StateUpdate {
-                peer_update,
-                node: map_response.node.as_ref().map(Into::into),
-                derp: map_response
-                    .derp_map
-                    .as_ref()
-                    .map(|x| crate::convert_derp_map(x).collect()),
-                ping: map_response.ping_request,
-                packetfilter,
-                pop_browser_url: map_response.pop_browser_url.and_then(|u| {
-                    u.parse()
-                        .inspect_err(|e| tracing::error!(error = %e, "invalid pop browser url"))
-                        .ok()
-                }),
-                dial_plan: map_response.control_dial_plan.map(Into::into),
-            },
-            (reader, still_awaiting),
-        ))
-    })
+                Some(PeerUpdate::Delta {
+                    patch: updates.values().cloned().collect(),
+                    remove: map_response.peers_removed.unwrap_or_default(),
+                    upsert: map_response
+                        .peers_changed
+                        .unwrap_or_default()
+                        .iter()
+                        .map(owned)
+                        .collect(),
+                })
+            } else if awaiting_netmap && map_response.node.is_some() {
+                Some(PeerUpdate::Full(Vec::new()))
+            } else {
+                None
+            };
+
+            Some((
+                StateUpdate {
+                    peer_update,
+                    node: map_response.node.as_ref().map(owned),
+                    derp: map_response
+                        .derp_map
+                        .as_ref()
+                        .map(|x| crate::convert_derp_map(x).collect()),
+                    ping: map_response.ping_request,
+                    packetfilter,
+                    pop_browser_url: map_response.pop_browser_url.and_then(|u| {
+                        u.parse()
+                            .inspect_err(|e| tracing::error!(error = %e, "invalid pop browser url"))
+                            .ok()
+                    }),
+                    dial_plan: map_response.control_dial_plan.map(Into::into),
+                },
+                (reader, still_awaiting, logins),
+            ))
+        },
+    )
 }
 
 fn packet_filter(map_response: &MapResponse<'_>) -> Option<FilterUpdate> {
@@ -405,5 +421,62 @@ mod tests {
             "{:?}",
             updates[2].peer_update
         );
+    }
+
+    fn node(id: u64, user: i64) -> serde_json::Value {
+        let mut node: serde_json::Value = serde_json::from_str(NODE).unwrap();
+        node["ID"] = id.into();
+        node["StableID"] = format!("n{id}").into();
+        node["Name"] = format!("n{id}.example.ts.net.").into();
+        node["User"] = user.into();
+        node
+    }
+
+    fn frame(out: &mut Vec<u8>, response: serde_json::Value) {
+        let body = serde_json::to_vec(&response).unwrap();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+    }
+
+    fn peers(update: &StateUpdate) -> Vec<crate::Node> {
+        match update.peer_update.as_ref().unwrap() {
+            PeerUpdate::Full(nodes) => nodes.clone(),
+            PeerUpdate::Delta { upsert, .. } => upsert.clone(),
+        }
+    }
+
+    /// A node takes its owner's login from the profile sent beside it, and keeps finding it
+    /// in later responses, which carry only new or changed profiles.
+    #[tokio::test]
+    async fn nodes_carry_their_owners_login() {
+        let mut bytes = Vec::new();
+        frame(
+            &mut bytes,
+            serde_json::json!({
+                "Node": node(1, 42),
+                "Peers": [node(2, 42), node(3, 7)],
+                "UserProfiles": [{"ID": 42, "LoginName": "alice@example.com"}],
+            }),
+        );
+        frame(
+            &mut bytes,
+            serde_json::json!({
+                "PeersChanged": [node(4, 42), node(5, 9)],
+                "UserProfiles": [{"ID": 9, "LoginName": "bob@example.com"}],
+            }),
+        );
+        let updates: Vec<StateUpdate> = map_stream(bytes.as_slice()).collect().await;
+        assert_eq!(updates.len(), 2);
+
+        let me = updates[0].node.as_ref().unwrap();
+        assert_eq!(me.user_login.as_deref(), Some("alice@example.com"));
+        let first = peers(&updates[0]);
+        assert_eq!(first[0].user_login.as_deref(), Some("alice@example.com"));
+        assert_eq!(first[1].user_id, 7);
+        assert_eq!(first[1].user_login, None, "no profile was sent for user 7");
+
+        let later = peers(&updates[1]);
+        assert_eq!(later[0].user_login.as_deref(), Some("alice@example.com"));
+        assert_eq!(later[1].user_login.as_deref(), Some("bob@example.com"));
     }
 }
