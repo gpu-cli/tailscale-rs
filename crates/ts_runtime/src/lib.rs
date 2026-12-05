@@ -59,6 +59,10 @@ pub struct Config {
     pub udp_buffer_size: usize,
     /// The number of datagrams each UDP socket's receive buffer holds at most.
     pub udp_message_count: usize,
+    /// The size in bytes of each TCP socket's send and receive buffers.
+    pub tcp_buffer_size: usize,
+    /// Whether TCP sockets send each write and acknowledge each segment at once.
+    pub tcp_nodelay: bool,
 }
 
 impl kameo::Actor for Runtime {
@@ -122,7 +126,8 @@ impl kameo::Actor for Runtime {
             (
                 env.clone(),
                 netstack::netcore::Config {
-                    tcp_buffer_size: 64 * 1024,
+                    tcp_buffer_size: config.tcp_buffer_size,
+                    tcp_nodelay: config.tcp_nodelay,
                     command_channel_capacity: Some(128),
                     udp_buffer_size: config.udp_buffer_size,
                     udp_message_count: config.udp_message_count,

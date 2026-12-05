@@ -14,6 +14,9 @@ pub const DEFAULT_UDP_BUFFER_SIZE: usize = 4 * 1024;
 /// The default for [`Config::udp_message_count`].
 pub const DEFAULT_UDP_MESSAGE_COUNT: usize = 32;
 
+/// The default for [`Config::tcp_buffer_size`].
+pub const DEFAULT_TCP_BUFFER_SIZE: usize = 64 * 1024;
+
 /// Config for connecting to Tailscale.
 pub struct Config {
     /// The cryptographic keys representing this node's identity.
@@ -57,6 +60,14 @@ pub struct Config {
 
     /// The number of datagrams each UDP socket's receive buffer holds at most.
     pub udp_message_count: usize,
+
+    /// The size in bytes of each TCP socket's send and receive buffers. A connection sends
+    /// at most this much a round trip, and a write waits while the send buffer is full.
+    pub tcp_buffer_size: usize,
+
+    /// Send each TCP write at once and acknowledge each segment at once, as `TCP_NODELAY`
+    /// and no delayed acknowledgement do on an operating system's stack.
+    pub tcp_nodelay: bool,
 }
 
 impl Config {
@@ -158,6 +169,8 @@ impl Default for Config {
             ephemeral: false,
             udp_buffer_size: DEFAULT_UDP_BUFFER_SIZE,
             udp_message_count: DEFAULT_UDP_MESSAGE_COUNT,
+            tcp_buffer_size: DEFAULT_TCP_BUFFER_SIZE,
+            tcp_nodelay: false,
         }
     }
 }

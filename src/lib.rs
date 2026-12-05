@@ -211,6 +211,8 @@ impl Device {
             keys,
             udp_buffer_size: config.udp_buffer_size,
             udp_message_count: config.udp_message_count,
+            tcp_buffer_size: config.tcp_buffer_size,
+            tcp_nodelay: config.tcp_nodelay,
         });
 
         rt.wait_for_startup_result()
