@@ -10,15 +10,13 @@ mod stream;
 pub use listener::{ListenerHandle, TcpListenerState};
 
 impl netcore::Netstack {
-    fn tcp_buffer(&self) -> tcp::SocketBuffer<'static> {
-        tcp::SocketBuffer::new(vec![0; self.config.tcp_buffer_size])
-    }
-
-    /// A new TCP socket with this stack's buffers and options. An accepted connection is
-    /// its listening socket, so it carries the same options.
-    fn tcp_socket(&self) -> tcp::Socket<'static> {
-        let mut socket = tcp::Socket::new(self.tcp_buffer(), self.tcp_buffer());
-        if self.config.tcp_nodelay {
+    /// A new TCP socket with the buffers and options `config` names. An accepted connection
+    /// is its listening socket, so it carries the same options. Takes the config alone so a
+    /// caller holding another field of the stack mutably can still make one.
+    fn tcp_socket(config: &netcore::Config) -> tcp::Socket<'static> {
+        let buffer = || tcp::SocketBuffer::new(vec![0; config.tcp_buffer_size]);
+        let mut socket = tcp::Socket::new(buffer(), buffer());
+        if config.tcp_nodelay {
             socket.set_nagle_enabled(false);
             socket.set_ack_delay(None);
         }
