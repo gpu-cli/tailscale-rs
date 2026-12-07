@@ -199,7 +199,9 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
 /// (`ConnectionReset`) unless `SIO_UDP_CONNRESET` is off, and other systems can report
 /// `ConnectionRefused`. Such an error belongs to that earlier send, not to the socket, and
 /// the datagrams queued behind it are still there, so it is skipped rather than returned: a
-/// peer that went away must not end the receive stream or the runtime.
+/// peer that went away must not end the receive stream or the runtime. At most
+/// [`MOST_SKIPPED`] are skipped in one batch, which then ends with what it has read, so a
+/// stream of them never holds the task in one poll.
 fn recv_batch(
     buf: &mut BytesMut,
     v: &mut Vec<(SocketAddr, PacketMut)>,
@@ -210,6 +212,7 @@ fn recv_batch(
     // size each time we try a receive in the loop below.
     const REQUIRED_CAPACITY: usize = u16::MAX as _;
 
+    let mut skipped = 0;
     loop {
         if buf.len() < REQUIRED_CAPACITY {
             buf.resize(REQUIRED_CAPACITY, 0);
@@ -222,6 +225,10 @@ fn recv_batch(
             }
             Err(e) if is_earlier_send_unreachable(&e) => {
                 tracing::debug!(error = %e, "udp receive: an earlier send was unreachable, skipped");
+                skipped += 1;
+                if skipped >= MOST_SKIPPED {
+                    return Ok(());
+                }
                 continue;
             }
             Err(e) => return Err(e),
@@ -231,6 +238,9 @@ fn recv_batch(
         v.push((who, PacketMut::from(pkt_buf)));
     }
 }
+
+/// The most unreachable reports one receive batch skips before it ends.
+const MOST_SKIPPED: usize = 64;
 
 /// Whether a receive error reports an earlier send's ICMP unreachable (see [`recv_batch`]).
 fn is_earlier_send_unreachable(e: &io::Error) -> bool {
@@ -527,6 +537,27 @@ mod tests {
         let got: Vec<Vec<u8>> = v.iter().map(|(_, p)| p.as_ref().to_vec()).collect();
         assert_eq!(got, [b"one".to_vec(), b"two".to_vec()]);
         assert!(script.is_empty());
+    }
+
+    /// A run of unreachable reports ends the batch after [`MOST_SKIPPED`], keeping what it
+    /// read, rather than holding the task.
+    #[test]
+    fn recv_batch_bounds_the_reports_it_skips() {
+        let from: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+        let mut calls = 0;
+        let mut buf = BytesMut::new();
+        let mut v = vec![];
+        recv_batch(&mut buf, &mut v, |out| {
+            calls += 1;
+            if calls == 1 {
+                out[0] = 7;
+                return Ok((1, from));
+            }
+            Err(io::Error::from(ErrorKind::ConnectionReset))
+        })
+        .unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(calls, 1 + MOST_SKIPPED);
     }
 
     /// Any other receive error still ends the batch.
