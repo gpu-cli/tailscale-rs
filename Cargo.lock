@@ -6560,6 +6560,7 @@ dependencies = [
  "ts_tunnel",
  "ts_util",
  "url",
+ "windows-sys 0.61.2",
  "yoke",
  "zerocopy",
 ]

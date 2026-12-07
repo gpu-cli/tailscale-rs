@@ -49,6 +49,10 @@ bytes.workspace = true
 itertools.workspace = true
 zerocopy.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Turns off SIO_UDP_CONNRESET on the direct UDP sockets.
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
 [dev-dependencies]
 chrono.workspace = true
 itertools.workspace = true

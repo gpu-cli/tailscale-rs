@@ -113,12 +113,16 @@ impl kameo::Actor for DirectActor {
             .await?;
 
         let sock4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        ignore_icmp_unreachable(&sock4);
         let sock4 = Arc::new(sock4);
         tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
 
         slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
 
-        let sock6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
+        let sock6 = UdpSocket::bind("[::]:0").await.ok().map(|sock| {
+            ignore_icmp_unreachable(&sock);
+            Arc::new(sock)
+        });
         if let Some(sock6) = sock6.as_ref() {
             tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
             slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
@@ -167,12 +171,7 @@ impl DirectActor {
 }
 
 fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
-    // Required capacity to receive a UDP datagram. Any smaller and data may technically be dropped
-    // with a large MTU or a large fragmented packet. We keep the buffer capacity topped off to this
-    // size each time we try a receive in the loop below.
-    const REQUIRED_CAPACITY: usize = u16::MAX as _;
-
-    let buf = BytesMut::zeroed(REQUIRED_CAPACITY);
+    let buf = BytesMut::zeroed(u16::MAX as usize);
 
     futures_util::stream::try_unfold((sock, buf), async |(sock, mut buf)| {
         let mut v = vec![];
@@ -183,22 +182,7 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
             let sock = sock.borrow();
             sock.readable().await?;
 
-            loop {
-                if buf.len() < REQUIRED_CAPACITY {
-                    buf.resize(REQUIRED_CAPACITY, 0);
-                }
-
-                let (n, who) = match sock.try_recv_from(&mut buf) {
-                    Ok((n, who)) => (n, who),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        break;
-                    }
-                    Err(e) => return Err(e),
-                };
-
-                let pkt_buf = buf.split_to(n);
-                v.push((who, PacketMut::from(pkt_buf)));
-            }
+            recv_batch(&mut buf, &mut v, |buf| sock.try_recv_from(buf))?;
         };
 
         tracing::trace!(n_pkts = v.len(), "udp rx batch");
@@ -207,6 +191,92 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
     })
     .map(UdpRx)
 }
+
+/// Reads every datagram `try_recv_from` has ready into `v`, until it would block.
+///
+/// An unconnected UDP socket can report an ICMP port or host unreachable, caused by an
+/// earlier send, as an error on a later receive: Windows does so as `WSAECONNRESET`
+/// (`ConnectionReset`) unless `SIO_UDP_CONNRESET` is off, and other systems can report
+/// `ConnectionRefused`. Such an error belongs to that earlier send, not to the socket, and
+/// the datagrams queued behind it are still there, so it is skipped rather than returned: a
+/// peer that went away must not end the receive stream or the runtime.
+fn recv_batch(
+    buf: &mut BytesMut,
+    v: &mut Vec<(SocketAddr, PacketMut)>,
+    mut try_recv_from: impl FnMut(&mut [u8]) -> io::Result<(usize, SocketAddr)>,
+) -> io::Result<()> {
+    // Required capacity to receive a UDP datagram. Any smaller and data may technically be dropped
+    // with a large MTU or a large fragmented packet. We keep the buffer capacity topped off to this
+    // size each time we try a receive in the loop below.
+    const REQUIRED_CAPACITY: usize = u16::MAX as _;
+
+    loop {
+        if buf.len() < REQUIRED_CAPACITY {
+            buf.resize(REQUIRED_CAPACITY, 0);
+        }
+
+        let (n, who) = match try_recv_from(buf) {
+            Ok((n, who)) => (n, who),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                return Ok(());
+            }
+            Err(e) if is_earlier_send_unreachable(&e) => {
+                tracing::debug!(error = %e, "udp receive: an earlier send was unreachable, skipped");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        let pkt_buf = buf.split_to(n);
+        v.push((who, PacketMut::from(pkt_buf)));
+    }
+}
+
+/// Whether a receive error reports an earlier send's ICMP unreachable (see [`recv_batch`]).
+fn is_earlier_send_unreachable(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+    )
+}
+
+/// Turns off Windows' report of an ICMP port unreachable as `WSAECONNRESET` on the next
+/// receive (`SIO_UDP_CONNRESET`), which would otherwise interrupt a receive batch for each
+/// peer port that has closed. [`recv_batch`] skips the error anyway, for systems and
+/// sockets where this cannot be turned off.
+#[cfg(windows)]
+fn ignore_icmp_unreachable(sock: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+
+    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SOCKET, WSAIoctl};
+
+    let enable: u32 = 0;
+    let mut returned: u32 = 0;
+    // SAFETY: the socket is open for the call, the input buffer is a live u32 of the size
+    // given, no output buffer is passed, and the call is synchronous (no overlapped I/O).
+    let rc = unsafe {
+        WSAIoctl(
+            sock.as_raw_socket() as SOCKET,
+            SIO_UDP_CONNRESET,
+            (&raw const enable).cast(),
+            size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if rc != 0 {
+        tracing::debug!(
+            error = %io::Error::last_os_error(),
+            "could not turn off SIO_UDP_CONNRESET; unreachable reports are skipped on receive"
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn ignore_icmp_unreachable(_sock: &UdpSocket) {}
 
 impl Message<Arc<PeerState>> for DirectActor {
     type Reply = ();
@@ -423,5 +493,108 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                 panic!()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::VecDeque, time::Duration};
+
+    use super::*;
+
+    /// A receive that reports an earlier send's unreachable between two datagrams reads both
+    /// and returns no error.
+    #[test]
+    fn recv_batch_skips_an_earlier_sends_unreachable() {
+        let from: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+        let mut script: VecDeque<io::Result<&[u8]>> = VecDeque::from([
+            Ok(&b"one"[..]),
+            Err(io::Error::from(ErrorKind::ConnectionReset)),
+            Err(io::Error::from(ErrorKind::ConnectionRefused)),
+            Ok(&b"two"[..]),
+            Err(io::Error::from(ErrorKind::WouldBlock)),
+        ]);
+        let mut buf = BytesMut::new();
+        let mut v = vec![];
+
+        recv_batch(&mut buf, &mut v, |out| {
+            let pkt = script.pop_front().expect("read past the script")?;
+            out[..pkt.len()].copy_from_slice(pkt);
+            Ok((pkt.len(), from))
+        })
+        .expect("an unreachable report ends the batch");
+
+        let got: Vec<Vec<u8>> = v.iter().map(|(_, p)| p.as_ref().to_vec()).collect();
+        assert_eq!(got, [b"one".to_vec(), b"two".to_vec()]);
+        assert!(script.is_empty());
+    }
+
+    /// Any other receive error still ends the batch.
+    #[test]
+    fn recv_batch_returns_other_errors() {
+        let mut buf = BytesMut::new();
+        let mut v = vec![];
+        let err = recv_batch(&mut buf, &mut v, |_| {
+            Err(io::Error::from(ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    fn closed_port() -> SocketAddr {
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        gone.local_addr().unwrap()
+    }
+
+    /// On a real socket, a send to a closed port and then a datagram from a live one yields
+    /// the datagram, never an error. Windows reports the closed port as `WSAECONNRESET` on
+    /// the next receive; the socket here keeps that report on, so the receive must skip it.
+    #[tokio::test]
+    async fn udp_rx_survives_a_send_to_a_closed_port() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+
+        sock.send_to(b"hello?", closed_port()).await.unwrap();
+        // Let the port unreachable arrive before the live datagram, so it is first in line.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        peer.send_to(b"live", addr).await.unwrap();
+
+        let mut rx = std::pin::pin!(udp_rx(sock));
+        let got = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let UdpRx(batch) = rx.next().await.expect("the receive stream ended");
+                let batch = batch.expect("receive error");
+                if let Some(pkts) = batch.get(&peer_addr) {
+                    return pkts[0].as_ref().to_vec();
+                }
+            }
+        })
+        .await
+        .expect("no datagram");
+        assert_eq!(got, b"live");
+    }
+
+    /// With the report turned off, a send to a closed port leaves nothing to receive.
+    #[tokio::test]
+    async fn ignore_icmp_unreachable_leaves_no_report() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        ignore_icmp_unreachable(&sock);
+
+        // A blocking receive, so the system is asked even when tokio sees no readiness.
+        let sock = sock.into_std().unwrap();
+        sock.set_nonblocking(false).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        sock.send_to(b"hello?", closed_port()).unwrap();
+
+        let mut buf = [0u8; 16];
+        let err = sock.recv_from(&mut buf).unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+            "{err}"
+        );
     }
 }
