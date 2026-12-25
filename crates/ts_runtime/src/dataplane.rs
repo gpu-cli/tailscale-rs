@@ -49,6 +49,18 @@ impl DataplaneActor {
         self.dataplane.new_underlay_transport().await
     }
 
+    /// Has the datagrams sent from a local UDP port go ahead of ordinary traffic, or no longer.
+    #[message]
+    pub async fn expedite_udp_port(
+        &self,
+        /// The local port.
+        port: u16,
+        /// Whether they go ahead.
+        expedite: bool,
+    ) {
+        self.dataplane.expedite_udp_port(port, expedite).await
+    }
+
     /// Send a message directly to an underlay transport, bypassing the routing layer.
     #[message]
     pub async fn send_underlay(

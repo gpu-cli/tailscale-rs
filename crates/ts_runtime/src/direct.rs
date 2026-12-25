@@ -19,7 +19,6 @@
 //! be used when absolutely necessary, i.e. disco).
 
 use std::{
-    borrow::Borrow,
     collections::HashMap,
     io,
     io::ErrorKind,
@@ -35,7 +34,7 @@ use kameo::{
     actor::ActorRef,
     message::{Context, Message, StreamMessage},
 };
-use tokio::net::UdpSocket;
+use tokio::{net::UdpSocket, sync::Mutex};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
@@ -55,8 +54,8 @@ use crate::{
 pub struct DirectActor {
     transport_id: UnderlayTransportId,
 
-    sock4: Arc<UdpSocket>,
-    sock6: Option<Arc<UdpSocket>>,
+    sock4: Arc<MarkedSocket>,
+    sock6: Option<Arc<MarkedSocket>>,
 
     tx: Tx<FromUnderlay>,
 
@@ -94,7 +93,7 @@ impl DirectActor {
             .await
     }
 
-    fn sock(&self, ipv4: bool) -> Option<&UdpSocket> {
+    fn sock(&self, ipv4: bool) -> Option<&MarkedSocket> {
         if ipv4 {
             Some(self.sock4.as_ref())
         } else {
@@ -114,17 +113,17 @@ impl kameo::Actor for DirectActor {
 
         let sock4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         ignore_icmp_unreachable(&sock4);
-        let sock4 = Arc::new(sock4);
-        tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
+        let sock4 = Arc::new(MarkedSocket::new(sock4));
+        tracing::debug!(transport_id = ?id, local_addr = %sock4.socket.local_addr().unwrap(), "direct udp4 socket bound");
 
         slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
 
         let sock6 = UdpSocket::bind("[::]:0").await.ok().map(|sock| {
             ignore_icmp_unreachable(&sock);
-            Arc::new(sock)
+            Arc::new(MarkedSocket::new(sock))
         });
         if let Some(sock6) = sock6.as_ref() {
-            tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
+            tracing::debug!(transport_id = ?id, local_addr = %sock6.socket.local_addr().unwrap(), "direct udp6 socket bound");
             slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
         } else {
             tracing::debug!("could not bind ipv6 direct");
@@ -166,11 +165,99 @@ impl DirectActor {
             }
         };
 
-        sock.send_to(&buf, ep).await.map(|_| ())
+        sock.send_to(&buf, ep, false).await
     }
 }
 
-fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
+/// A UDP socket that marks single datagrams as video for Wi-Fi's queues.
+///
+/// One socket sends everything, since a second one would have a port, and so a way through
+/// NAT, of its own. The mark is the socket's, so it is changed between datagrams when the
+/// next one differs; only the actor sends, one datagram at a time.
+struct MarkedSocket {
+    socket: UdpSocket,
+    /// What the socket is set to, and whether setting it ever failed, after which every
+    /// datagram goes unmarked.
+    marked: Mutex<Option<bool>>,
+}
+
+impl MarkedSocket {
+    fn new(socket: UdpSocket) -> Self {
+        Self {
+            socket,
+            marked: Mutex::new(Some(false)),
+        }
+    }
+
+    async fn send_to(&self, buf: &[u8], to: SocketAddr, marked: bool) -> io::Result<()> {
+        let mut now = self.marked.lock().await;
+        if now.is_some_and(|now| now != marked) {
+            *now = match set_mark(&self.socket, to.is_ipv4(), marked) {
+                Ok(()) => Some(marked),
+                Err(e) => {
+                    tracing::debug!(error = %e, "could not mark datagrams; they go unmarked");
+                    set_mark(&self.socket, to.is_ipv4(), false).ok();
+                    None
+                }
+            };
+        }
+        // Held over the send, so no other datagram changes the mark under this one.
+        self.socket.send_to(buf, to).await.map(|_| ())
+    }
+}
+
+/// DSCP AF41, interactive video, where the header keeps it above the two ECN bits.
+const VIDEO: u32 = 34 << 2;
+
+/// Marks what `sock` sends next as video, or no longer.
+fn set_mark(sock: &UdpSocket, ipv4: bool, marked: bool) -> io::Result<()> {
+    let sock = socket2::SockRef::from(sock);
+    #[cfg(target_vendor = "apple")]
+    set_service_type(&sock, marked)?;
+    let tos = if marked { VIDEO } else { 0 };
+    if ipv4 {
+        return sock.set_tos_v4(tos);
+    }
+    #[cfg(not(windows))]
+    return sock.set_tclass_v6(tos);
+    // Windows takes no traffic class for IPv6 this way.
+    #[cfg(windows)]
+    Ok(())
+}
+
+/// Apple's systems choose the Wi-Fi queue by this, not by the header.
+#[cfg(target_vendor = "apple")]
+fn set_service_type(sock: &socket2::Socket, marked: bool) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // <sys/socket.h>
+    const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+    const NET_SERVICE_TYPE_BE: libc::c_int = 0;
+    const NET_SERVICE_TYPE_RV: libc::c_int = 5;
+
+    let kind = if marked {
+        NET_SERVICE_TYPE_RV
+    } else {
+        NET_SERVICE_TYPE_BE
+    };
+    // SAFETY: the socket is open for the call, and the value is a live c_int of the size given.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_NET_SERVICE_TYPE,
+            (&raw const kind).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn udp_rx(sock: Arc<MarkedSocket>) -> impl Stream<Item = UdpRx> {
     let buf = BytesMut::zeroed(u16::MAX as usize);
 
     futures_util::stream::try_unfold((sock, buf), async |(sock, mut buf)| {
@@ -179,7 +266,7 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
         // Batch receive: wait until any packets are available from the socket, then try
         // to read as many as possible until we exhaust the underlying buffer and see a wouldblock.
         {
-            let sock = sock.borrow();
+            let sock = &sock.socket;
             sock.readable().await?;
 
             recv_batch(&mut buf, &mut v, |buf| sock.try_recv_from(buf))?;
@@ -313,8 +400,8 @@ impl Message<SendDisco> for DirectActor {
             return;
         };
 
-        if let Err(e) = sock.send_to(&buf, ep).await {
-            tracing::warn!(?ep, error = %e, ?sock, "sending disco msg");
+        if let Err(e) = sock.send_to(&buf, ep, false).await {
+            tracing::warn!(?ep, error = %e, "sending disco msg");
         } else {
             tracing::trace!(?ep, "sent disco msg");
         }
@@ -370,7 +457,7 @@ impl Message<Arc<netmon::State>> for DirectActor {
 
             let Some(port) = self
                 .sock(ip.is_ipv4())
-                .map(|x| x.local_addr().unwrap().port())
+                .map(|x| x.socket.local_addr().unwrap().port())
             else {
                 continue;
             };
@@ -455,8 +542,10 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
 
         tracing::trace!(?ep_info, selected_addr = %addr, n_pkts = pkts.len(), "udp tx batch");
 
+        let on_link = self.reachable.contains(addr.ip());
         for pkt in pkts {
-            if let Err(e) = sock.send_to(&pkt, addr).await {
+            let marked = on_link && pkt.expedited();
+            if let Err(e) = sock.send_to(&pkt, addr, marked).await {
                 tracing::error!(error = %e, "sending packet");
             }
         }
@@ -593,7 +682,7 @@ mod tests {
         let peer_addr = peer.local_addr().unwrap();
         peer.send_to(b"live", addr).await.unwrap();
 
-        let mut rx = std::pin::pin!(udp_rx(sock));
+        let mut rx = std::pin::pin!(udp_rx(Arc::new(MarkedSocket::new(sock))));
         let got = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let UdpRx(batch) = rx.next().await.expect("the receive stream ended");
@@ -627,5 +716,34 @@ mod tests {
             matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
             "{err}"
         );
+    }
+
+    /// Each datagram leaves with the mark it was sent with, whatever went before it.
+    #[tokio::test]
+    async fn a_mark_is_one_datagrams_alone() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = peer.local_addr().unwrap();
+        let sock = MarkedSocket::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let tos = || socket2::SockRef::from(&sock.socket).tos_v4().unwrap();
+
+        for marked in [false, true, true, false, true] {
+            sock.send_to(b"x", to, marked).await.unwrap();
+            assert_eq!(tos(), if marked { VIDEO } else { 0 });
+        }
+    }
+
+    /// A socket that once refused the mark still sends, and never asks again.
+    #[tokio::test]
+    async fn a_refused_mark_leaves_every_datagram_unmarked() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = peer.local_addr().unwrap();
+        let sock = MarkedSocket::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        *sock.marked.lock().await = None;
+
+        sock.send_to(b"still here", to, true).await.unwrap();
+        assert_eq!(socket2::SockRef::from(&sock.socket).tos_v4().unwrap(), 0);
+        let mut buf = [0; 16];
+        let (n, _) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"still here");
     }
 }

@@ -209,6 +209,17 @@ impl DataPlane {
         transport.send((ep, buf)).is_ok()
     }
 
+    /// Has every datagram this node sends from the local UDP `port` go ahead of ordinary
+    /// traffic, or no longer.
+    pub async fn expedite_udp_port(&self, port: u16, expedite: bool) {
+        let ports = &mut self.core_state.lock().await.sync.expedited_ports;
+        if expedite {
+            ports.insert(port);
+        } else {
+            ports.remove(&port);
+        }
+    }
+
     /// Run the data plane forever, moving packets from the input queues to output queues.
     pub async fn run(&self) -> Infallible {
         loop {

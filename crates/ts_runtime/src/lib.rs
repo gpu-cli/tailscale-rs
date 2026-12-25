@@ -194,6 +194,7 @@ forward!(
     control_runner::AuthUrl,
 );
 forward!(RouteUpdater, route_updater::PeerPath);
+forward!(DataplaneActor, dataplane::ExpediteUdpPort);
 forward!(
     PeerTracker,
     peer_tracker::PeerByName,

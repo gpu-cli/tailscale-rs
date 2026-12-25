@@ -173,9 +173,23 @@ pub struct PacketMut {
     /// The backing buffer for this packet; effectively a pointer, length, and capacity of a
     /// contiguous slice of memory. Supports dynamic resizing/reallocation when necessary.
     contents: BytesMut,
+    /// Whether this node asked for the packet to go ahead of ordinary traffic.
+    expedited: bool,
 }
 
 impl PacketMut {
+    /// Whether this node asked for the packet to go ahead of ordinary traffic on the link it
+    /// leaves by. Never read from the packet's bytes, and not sent with them.
+    pub fn expedited(&self) -> bool {
+        self.expedited
+    }
+
+    /// Asks for the packet to go ahead of ordinary traffic, or no longer. Changing the
+    /// contents, encryption included, keeps the answer.
+    pub fn set_expedited(&mut self, expedited: bool) {
+        self.expedited = expedited;
+    }
+
     /// Constructs a new [PacketMut] and allocates an underlying buffer of the given `size` on the
     /// heap. The newly-allocated underlying buffer is filled with zero bytes (`0u8`).
     ///
@@ -191,6 +205,7 @@ impl PacketMut {
     pub fn new(size: usize) -> Self {
         Self {
             contents: BytesMut::zeroed(size),
+            expedited: false,
         }
     }
 
@@ -210,6 +225,7 @@ impl PacketMut {
     pub fn with_capacity(size: usize) -> Self {
         Self {
             contents: BytesMut::with_capacity(size),
+            expedited: false,
         }
     }
 
@@ -446,6 +462,7 @@ impl PacketMut {
     pub fn split_off(&mut self, at: usize) -> PacketMut {
         Self {
             contents: self.contents.split_off(at),
+            expedited: self.expedited,
         }
     }
 
@@ -477,6 +494,7 @@ impl PacketMut {
     pub fn split_to(&mut self, at: usize) -> PacketMut {
         Self {
             contents: self.contents.split_to(at),
+            expedited: self.expedited,
         }
     }
 
@@ -644,6 +662,7 @@ impl crypto_box::aead::Buffer for PacketMut {
 impl From<&[u8]> for PacketMut {
     fn from(value: &[u8]) -> Self {
         Self {
+            expedited: false,
             contents: BytesMut::from(value),
         }
     }
@@ -652,6 +671,7 @@ impl From<&[u8]> for PacketMut {
 impl<const N: usize> From<&[u8; N]> for PacketMut {
     fn from(value: &[u8; N]) -> Self {
         Self {
+            expedited: false,
             contents: BytesMut::from(value.as_ref()),
         }
     }
@@ -660,6 +680,7 @@ impl<const N: usize> From<&[u8; N]> for PacketMut {
 impl From<Vec<u8>> for PacketMut {
     fn from(value: Vec<u8>) -> Self {
         Self {
+            expedited: false,
             contents: BytesMut::from(value.as_slice()),
         }
     }
@@ -667,7 +688,10 @@ impl From<Vec<u8>> for PacketMut {
 
 impl From<BytesMut> for PacketMut {
     fn from(value: BytesMut) -> Self {
-        Self { contents: value }
+        Self {
+            contents: value,
+            expedited: false,
+        }
     }
 }
 

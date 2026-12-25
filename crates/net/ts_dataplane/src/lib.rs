@@ -3,7 +3,7 @@
 extern crate ts_disco_protocol as disco;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -56,6 +56,9 @@ pub struct DataPlane {
     /// Connections this node opened, whose return traffic the packet filter lets in.
     flows: flows::Flows,
 
+    /// The local UDP ports whose datagrams go ahead of ordinary traffic.
+    pub expedited_ports: HashSet<u16>,
+
     /// Per-peer timestamps of last outgoing data packets.
     ///
     /// Used to determine whether we should be running path discovery for this peer.
@@ -83,6 +86,7 @@ impl DataPlane {
             events: Default::default(),
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
             flows: Default::default(),
+            expedited_ports: Default::default(),
             active_peers: Default::default(),
             wg_next: None,
             peer_gc_next: None,
@@ -117,10 +121,13 @@ impl DataPlane {
 
     /// Processes packets originating from the local device.
     #[tracing::instrument(skip_all, fields(n_packets = packets.len()))]
-    pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
+    pub fn process_outbound(&mut self, mut packets: Vec<PacketMut>) -> OutboundResult {
         let now = Instant::now();
-        for packet in &packets {
+        for packet in &mut packets {
             if let Some((src, dst, transport)) = flows::classify(packet.as_ref()) {
+                if let flows::Transport::Udp { src_port, .. } = transport {
+                    packet.set_expedited(self.expedited_ports.contains(&src_port));
+                }
                 self.flows.outbound(src, dst, transport, now);
             }
         }
@@ -415,4 +422,48 @@ pub struct InboundResult {
 
     /// STUN packets to be handled externally.
     pub stun: Vec<PacketMut>,
+}
+
+#[cfg(test)]
+mod tests {
+    use overlay_router::outbound::RouteAction;
+
+    use super::*;
+
+    fn datagram(src_port: u16) -> PacketMut {
+        let mut out = vec![];
+        etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [100, 64, 0, 2], 64)
+            .udp(src_port, 4747)
+            .write(&mut out, b"x")
+            .unwrap();
+        PacketMut::from(out.as_slice())
+    }
+
+    /// Only datagrams of a port asked for are expedited, whatever mark is in their own
+    /// header, and encryption keeps the answer.
+    #[test]
+    fn only_a_named_ports_datagrams_are_expedited() {
+        let mut plane = DataPlane::new(NodeKeyPair::random());
+        let local = ts_transport::OverlayTransportId::from(7);
+        let mut routes = ts_bart::Table::default();
+        routes.insert(
+            "100.64.0.2/32".parse().unwrap(),
+            RouteAction::Loopback(local),
+        );
+        plane.or_out.swap(routes);
+        plane.expedited_ports.insert(4747);
+        let mut foreign = datagram(5000);
+        foreign.as_mut()[1] = 0xb8;
+
+        let out = plane.process_outbound(vec![datagram(4747), foreign, datagram(4747)]);
+        let kept: Vec<bool> = out.loopback[&local]
+            .iter()
+            .map(PacketMut::expedited)
+            .collect();
+        assert_eq!(kept, [true, false, true]);
+
+        plane.expedited_ports.clear();
+        let out = plane.process_outbound(vec![datagram(4747)]);
+        assert!(!out.loopback[&local][0].expedited());
+    }
 }

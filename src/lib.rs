@@ -268,6 +268,20 @@ impl Device {
         self.channel.udp_bind(socket_addr).await.map_err(Into::into)
     }
 
+    /// Has the datagrams sent from the local UDP `port` go ahead of ordinary traffic, or no
+    /// longer: marked as video for Wi-Fi's queues.
+    ///
+    /// Only on the direct path to a peer on a network this device is itself on. The mark is
+    /// on the outer packet, so others on that network can tell these packets from the rest;
+    /// over the internet and through a DERP relay nothing is marked.
+    pub async fn expedite_udp_port(&self, port: u16, expedite: bool) -> Result<(), Error> {
+        self.runtime
+            .ask(ts_runtime::ExpediteUdpPort { port, expedite })
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
     /// Bind a TCP listener to the specified [`SocketAddr`].
     pub async fn tcp_listen(
         &self,

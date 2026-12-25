@@ -49,6 +49,13 @@ bytes.workspace = true
 itertools.workspace = true
 zerocopy.workspace = true
 
+# Marks datagrams for Wi-Fi's queues.
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+# Apple's own socket option for the same.
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 # Turns off SIO_UDP_CONNRESET on the direct UDP sockets.
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
