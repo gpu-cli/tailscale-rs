@@ -193,7 +193,10 @@ impl MarkedSocket {
         let mut now = self.marked.lock().await;
         if now.is_some_and(|now| now != marked) {
             *now = match set_mark(&self.socket, to.is_ipv4(), marked) {
-                Ok(()) => Some(marked),
+                Ok(()) => {
+                    tracing::trace!(%to, marked, "changed the mark");
+                    Some(marked)
+                }
                 Err(e) => {
                     tracing::debug!(error = %e, "could not mark datagrams; they go unmarked");
                     set_mark(&self.socket, to.is_ipv4(), false).ok();
