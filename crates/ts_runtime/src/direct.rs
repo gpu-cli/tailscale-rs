@@ -221,10 +221,11 @@ fn set_mark(sock: &UdpSocket, ipv4: bool, marked: bool) -> io::Result<()> {
     if ipv4 {
         return sock.set_tos_v4(tos);
     }
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
     return sock.set_tclass_v6(tos);
-    // Windows takes no traffic class for IPv6 this way.
-    #[cfg(windows)]
+    // socket2 offers no IPv6 traffic class elsewhere. iOS has its service type above; on
+    // Windows, IPv6 goes unmarked.
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     Ok(())
 }
 
