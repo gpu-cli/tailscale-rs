@@ -200,6 +200,14 @@ impl Netstack {
     ) {
         if resp.is_disconnected() && !complete_if_channel_dropped {
             tracing::trace!("caller channel dropped, bail");
+            // A connect in progress has a socket nobody else knows of.
+            if let (
+                Command::TcpStream(command::tcp::stream::Command::Connect { .. }),
+                Some(handle),
+            ) = (&command, handle)
+            {
+                self.abort_tcp(handle);
+            }
             return;
         }
 
@@ -228,6 +236,13 @@ impl Netstack {
 
                 if let Err(resp) = resp.send(otherwise) {
                     tracing::debug!(resp = ?resp.0, "response channel closed");
+                    if let Response::TcpStream(command::tcp::stream::Response::Connected {
+                        handle,
+                        ..
+                    }) = resp.0
+                    {
+                        self.abort_tcp(handle);
+                    }
                 }
             }
         }
@@ -638,4 +653,46 @@ fn set_loopback<const N: usize>(ips: &mut heapless::Vec<smoltcp::wire::IpCidr, N
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connect(stack: &mut Netstack) -> flume::Receiver<Response> {
+        let (resp, told) = flume::bounded(1);
+        stack.process_one_cmd(Request {
+            command: command::tcp::stream::Command::Connect {
+                local_endpoint: "100.64.0.2:32768".parse().unwrap(),
+                remote_endpoint: "100.64.0.1:80".parse().unwrap(),
+            }
+            .into(),
+            handle: None,
+            resp,
+            complete_if_channel_dropped: false,
+        });
+        told
+    }
+
+    /// A connect to a peer that says nothing never ends by itself, so its socket goes with
+    /// the caller that gave up.
+    #[test]
+    fn a_connect_whose_caller_is_gone_leaves_no_socket() {
+        let mut stack = Netstack::new(Config::default(), smoltcp::time::Instant::ZERO);
+        assert!(stack.direct_set_ips(["100.64.0.2".parse().unwrap()]));
+        let waits = connect(&mut stack);
+        drop(connect(&mut stack));
+        assert_eq!(stack.socket_set.iter().count(), 2);
+
+        stack.pump_blocked_commands();
+        stack.drain_tcp_closes();
+        assert_eq!(stack.socket_set.iter().count(), 1);
+        assert_eq!(stack.blocked_commands.len(), 1);
+
+        drop(waits);
+        stack.pump_blocked_commands();
+        stack.drain_tcp_closes();
+        assert_eq!(stack.socket_set.iter().count(), 0);
+        assert!(stack.blocked_commands.is_empty());
+    }
 }

@@ -157,6 +157,12 @@ impl Netstack {
         self.pending_tcp_closes.push(handle);
     }
 
+    /// Give up a connection whose caller went away before it had the stream.
+    pub(crate) fn abort_tcp(&mut self, handle: SocketHandle) {
+        self.socket_set.get_mut::<tcp::Socket>(handle).abort();
+        self.pending_tcp_closes.push(handle);
+    }
+
     /// Drop all TCP sockets that have finished closing.
     #[tracing::instrument(skip_all)]
     pub(crate) fn drain_tcp_closes(&mut self) {
