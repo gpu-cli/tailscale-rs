@@ -131,6 +131,10 @@ impl kameo::Actor for Uniderp {
         _: WeakActorRef<Self>,
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
+        // It isn't told of a stop its supervisor asked for. A kill would reach the instance that
+        // takes over as a linked actor's failure, and stop that one too.
+        let _ = self.task.stop_gracefully().await;
+
         self.env
             .tell::<Multiderp, _>(
                 None,

@@ -6,7 +6,7 @@ use std::{
 
 use futures_util::StreamExt;
 use kameo::{
-    actor::{ActorRef, Spawn},
+    actor::ActorRef,
     message::{Context, Message, StreamMessage},
 };
 use ts_dataplane::async_tokio::{
@@ -18,12 +18,13 @@ use ts_transport::{DynEndpoint, OverlayTransportId, UnderlayTransportId};
 use ts_util::fmt::{AsHexExt, HexCase};
 
 use crate::{
-    Error, Task,
+    Error,
     env::Env,
     packetfilter::PacketFilterState,
     peer_tracker::{PeerDb, PeerState},
     route_updater::{PeerRouteUpdate, SelfRouteUpdate},
     src_filter::SourceFilterState,
+    task::run_for,
 };
 
 pub struct DataplaneActor {
@@ -31,6 +32,7 @@ pub struct DataplaneActor {
     env: Env,
     /// The node key each WireGuard peer is configured with.
     wg_peers: HashMap<ts_tunnel::PeerId, ts_keys::NodePublicKey>,
+    _task: tokio_util::sync::DropGuard,
 }
 
 #[kameo::messages]
@@ -132,7 +134,7 @@ impl kameo::Actor for DataplaneActor {
 
         let task_dataplane = dataplane.clone();
 
-        Task::spawn_link(&slf, async move {
+        let task = run_for(&slf, async move {
             task_dataplane.run().await;
         })
         .await;
@@ -144,6 +146,7 @@ impl kameo::Actor for DataplaneActor {
             dataplane,
             env,
             wg_peers: HashMap::new(),
+            _task: task,
         })
     }
 }

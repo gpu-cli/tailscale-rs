@@ -6,6 +6,7 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_runtime): the dataplane, netstack and DERP loops end with a device that is shut down.
 - Fixed (ts_netstack_smoltcp): a new socket whose caller went away before the answer is closed.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06

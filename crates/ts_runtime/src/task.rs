@@ -2,11 +2,14 @@ use core::{marker::PhantomData, panic::AssertUnwindSafe, pin::Pin};
 
 use futures::FutureExt;
 use kameo::{
-    actor::{ActorRef, WeakActorRef},
+    actor::{ActorRef, Spawn, WeakActorRef},
     error::{ActorStopReason, Infallible},
     message::{Context, Message},
 };
-use tokio_util::task::AbortOnDropHandle;
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::AbortOnDropHandle,
+};
 
 /// An actor that runs a future and is associated bidirectionally with its lifecycle: the actor
 /// dying stops the task, and the task dying kills the actor.
@@ -67,6 +70,26 @@ pub struct Task<Fut>(Option<AbortOnDropHandle<()>>, PhantomData<Fut>);
 ///
 /// This can be used to operate generically over collections of tasks with different worker futures.
 pub type ErasedTask = Task<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>;
+
+/// Run `fut` as a [`Task`] linked to `owner`, until the guard returned is dropped. `owner` keeps
+/// the guard in its state, so that the task ends with it, also when a new instance takes over.
+///
+/// The link alone doesn't do that: an actor takes a linked one's normal stop as no reason to
+/// stop, and a supervised owner tells its links nothing as it stops.
+#[must_use = "the task ends as the guard is dropped"]
+pub(crate) async fn run_for<A: kameo::Actor>(
+    owner: &ActorRef<A>,
+    fut: impl Future<Output = ()> + Send + 'static,
+) -> DropGuard {
+    let ended = CancellationToken::new();
+    let guard = ended.clone().drop_guard();
+    Task::spawn_link(owner, async move {
+        ended.run_until_cancelled(fut).await;
+    })
+    .await;
+
+    guard
+}
 
 /// Run the task future.
 ///
@@ -153,12 +176,12 @@ mod test {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
 
-    use kameo::{actor::Spawn, error::HookError};
+    use kameo::error::HookError;
 
     use super::*;
 
@@ -185,6 +208,81 @@ mod test {
 
         assert!(rx.is_closed());
         assert!(rx.is_empty());
+    }
+
+    /// An actor that runs one endless task. It counts its tasks that run, and all it started.
+    struct Owner(#[allow(dead_code)] DropGuard);
+
+    #[derive(Clone, Default)]
+    struct Count {
+        running: Arc<AtomicUsize>,
+        started: Arc<AtomicUsize>,
+    }
+
+    impl Count {
+        async fn becomes(&self, running: usize, started: usize) {
+            let now = || {
+                (
+                    self.running.load(Ordering::SeqCst),
+                    self.started.load(Ordering::SeqCst),
+                )
+            };
+            let reached = tokio::time::timeout(Duration::from_secs(5), async {
+                while now() != (running, started) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            assert!(reached.await.is_ok(), "{:?}", now());
+        }
+    }
+
+    struct Runs(Arc<AtomicUsize>);
+
+    impl Drop for Runs {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl kameo::Actor for Owner {
+        type Args = Count;
+        type Error = core::convert::Infallible;
+
+        async fn on_start(count: Count, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+            count.started.fetch_add(1, Ordering::SeqCst);
+            count.running.fetch_add(1, Ordering::SeqCst);
+            let runs = Runs(count.running);
+            let task = run_for(&slf, async move {
+                let _runs = runs;
+                std::future::pending().await
+            });
+            Ok(Self(task.await))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_ends_with_its_owner() {
+        let count = Count::default();
+        let owner = Owner::spawn(count.clone());
+        count.becomes(1, 1).await;
+        owner.stop_gracefully().await.unwrap();
+        count.becomes(0, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_restarted_owner_has_one_task_and_none_once_its_supervisor_stops() {
+        let count = Count::default();
+        let supervisor = Task::spawn(std::future::pending::<()>());
+        let owner = Owner::supervise(&supervisor, count.clone()).spawn().await;
+        count.becomes(1, 1).await;
+
+        owner.kill();
+        count.becomes(1, 2).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        count.becomes(1, 2).await;
+
+        supervisor.stop_gracefully().await.unwrap();
+        count.becomes(0, 2).await;
     }
 
     #[tokio::test]

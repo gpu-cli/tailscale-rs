@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use kameo::{
-    actor::{ActorRef, Spawn},
+    actor::ActorRef,
     message::{Context, Message},
 };
 use netstack::{
@@ -9,14 +9,16 @@ use netstack::{
     netcore::{Channel, NetstackControl},
 };
 use tokio::sync::Mutex;
+use tokio_util::sync::DropGuard;
 use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
 use ts_packet::PacketMut;
 use ts_transport::OverlayTransportId;
 
-use crate::{Error, env::Env, task::Task};
+use crate::{Error, env::Env, task::run_for};
 
 pub struct NetstackActor {
     channel: Channel,
+    _tasks: [DropGuard; 3],
 }
 
 impl kameo::Actor for NetstackActor {
@@ -44,12 +46,12 @@ impl kameo::Actor for NetstackActor {
         ) = netstack::piped(config);
         let channel = netstack.command_channel();
 
-        Task::spawn_link(&slf, async move {
+        let stack = run_for(&slf, async move {
             netstack.run_tokio().await;
         })
         .await;
 
-        Task::spawn_link(&slf, async move {
+        let down = run_for(&slf, async move {
             while let Some(buf) = netstack_down_rx.recv_async().await {
                 if netstack_up.send((id, vec![buf.to_vec().into()])).is_err() {
                     break;
@@ -60,10 +62,10 @@ impl kameo::Actor for NetstackActor {
         })
         .await;
 
-        Task::spawn_link(&slf, async move {
+        let up = run_for(&slf, async move {
             // NetstackActor is supervised, so the same netstack down channel may be handed to
             // another actor instance if this one panics. We hold this mutex open indefinitely,
-            // relying on the Drop of this future to clean it up when the owning joinset drops.
+            // relying on the Drop of this future to clean it up when the actor's guard drops.
             let mut netstack_down = netstack_down.lock().await;
 
             while let Some(bufs) = netstack_down.recv().await {
@@ -79,7 +81,10 @@ impl kameo::Actor for NetstackActor {
 
         env.register(None, &slf).await?;
 
-        Ok(Self { channel })
+        Ok(Self {
+            channel,
+            _tasks: [stack, down, up],
+        })
     }
 }
 
