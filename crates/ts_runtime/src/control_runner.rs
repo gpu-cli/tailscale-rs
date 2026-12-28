@@ -626,9 +626,17 @@ impl kameo::Actor for DialerActor {
 impl DialerActor {
     #[message]
     async fn dial_next(&mut self, url: url::Url) -> Result<HttpConn, ts_control::Error> {
-        self.dialer
-            .full_connect_next(&url, &self.env.keys.machine_keys)
+        self.env
+            .given_up
+            .run_until_cancelled(
+                self.dialer
+                    .full_connect_next(&url, &self.env.keys.machine_keys),
+            )
             .await
+            .unwrap_or(Err(ControlError::Internal(
+                ts_control::InternalErrorKind::Io,
+                ts_control::Operation::ConnectToControlServer,
+            )))
     }
 
     #[message]

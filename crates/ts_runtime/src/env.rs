@@ -10,6 +10,7 @@ use kameo::{
 };
 use kameo_actors::scheduler::Scheduler;
 use smol_str::SmolStr;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     Error, ErrorKind,
@@ -26,6 +27,10 @@ pub struct Env {
     pub registry: ActorRef<Registry>,
 
     pub keys: Arc<ts_keys::NodeState>,
+
+    /// Cancelled when the runtime's start is given up. What may wait without end as it starts
+    /// (for an actor to register, for the control server) ends then, so its actors can stop.
+    pub given_up: CancellationToken,
 }
 
 impl Env {
@@ -35,6 +40,7 @@ impl Env {
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
+            given_up: CancellationToken::new(),
         }
     }
 
@@ -212,10 +218,7 @@ impl Env {
             }
 
             tracing::trace!("in ask: actor not available, wait until register");
-            self.registry
-                .ask(registry::Lookup::<A>::new(name.clone()).wait(true))
-                .await
-                .with_actor_info(&self.registry)?;
+            self.wait::<A>(name.clone()).await?;
         }
     }
 
@@ -253,9 +256,19 @@ impl Env {
     where
         A: kameo::Actor,
     {
-        self.registry
-            .ask(registry::Lookup::<A>::new(name).wait(true))
-            .await?;
+        self.given_up
+            .run_until_cancelled(
+                self.registry
+                    .ask(registry::Lookup::<A>::new(name).wait(true))
+                    .into_future(),
+            )
+            .await
+            .ok_or(Error {
+                kind: ErrorKind::ActorGone,
+                message_ty: Some("Lookup"),
+                target_actor: None,
+            })?
+            .with_actor_info(&self.registry)?;
 
         Ok(())
     }

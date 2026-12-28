@@ -133,10 +133,10 @@ pub use error::{Error, InternalErrorKind};
 #[doc(inline)]
 pub use ts_control::Node as NodeInfo;
 pub use ts_control::NodeStatus;
+use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 #[doc(inline)]
 pub use ts_runtime::PathKind;
-use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
-use ts_runtime::{Spawn, control_runner::AuthResponse};
+use ts_runtime::control_runner::AuthResponse;
 
 #[cfg(feature = "axum")]
 pub mod axum;
@@ -187,6 +187,9 @@ impl Device {
     ///
     /// Internally, this will spawn multiple asynchronous actors onto a Tokio runtime.
     ///
+    /// This has no limit of its own: it doesn't return while the control server can't be reached.
+    /// Dropped before it is ready, it stops all it had started.
+    ///
     /// # Example
     ///
     /// ```rust,no_run
@@ -205,7 +208,7 @@ impl Device {
         );
 
         let keys = (&config.key_state).into();
-        let rt = ts_runtime::Runtime::spawn(ts_runtime::Config {
+        let (runtime, channel) = ts_runtime::Runtime::start(ts_runtime::Config {
             control_config: config.into(),
             auth_key,
             keys,
@@ -213,21 +216,10 @@ impl Device {
             udp_message_count: config.udp_message_count,
             tcp_buffer_size: config.tcp_buffer_size,
             tcp_nodelay: config.tcp_nodelay,
-        });
-
-        rt.wait_for_startup_result()
-            .await
-            .map_err(ts_runtime::Error::from)?;
-
-        let (channel,) = rt
-            .ask(ts_runtime::GetChannel)
-            .await
-            .map_err(ts_runtime::Error::from)?;
-
-        Ok(Self {
-            runtime: rt,
-            channel,
         })
+        .await?;
+
+        Ok(Self { runtime, channel })
     }
 
     /// Report whether this node has been authorized to join the tailnet.

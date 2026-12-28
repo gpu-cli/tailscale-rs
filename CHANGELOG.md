@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (ts_runtime): `Runtime` is started with `Runtime::start`, which also returns the netstack's channel.
+- Fixed (Rust API): a `Device::new` that fails or is dropped stops all it had started.
 - Fixed (ts_runtime): the dataplane, netstack and DERP loops end with a device that is shut down.
 - Fixed (ts_netstack_smoltcp): a new socket whose caller went away before the answer is closed.
 

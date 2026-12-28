@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use kameo::message::Context;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     control_runner::ControlRunner, dataplane::DataplaneActor, env::RegForwarded,
@@ -65,12 +66,57 @@ pub struct Config {
     pub tcp_nodelay: bool,
 }
 
+/// A runtime that is starting. Dropped with it, the start is given up.
+struct Starting {
+    runtime: Option<ActorRef<Runtime>>,
+    given_up: CancellationToken,
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            self.given_up.cancel();
+            // A kill waits until the start ends, which the line above sees to.
+            runtime.kill();
+        }
+    }
+}
+
+impl Runtime {
+    /// Start a runtime, wait until it is up, and get its netstack's channel.
+    ///
+    /// This has no limit of its own: it doesn't return while the control server can't be reached.
+    /// A runtime that fails to start, or whose start is dropped, stops with all its actors and
+    /// connections.
+    pub async fn start(
+        config: Config,
+    ) -> Result<(ActorRef<Self>, netstack::netcore::Channel), Error> {
+        let given_up = CancellationToken::new();
+        let runtime = Self::spawn((config, given_up.clone()));
+        let mut starting = Starting {
+            runtime: Some(runtime.clone()),
+            given_up,
+        };
+        runtime.wait_for_startup_result().await?;
+        let (channel,) = runtime.ask(GetChannel).await?;
+
+        starting.runtime = None;
+        Ok((runtime, channel))
+    }
+}
+
 impl kameo::Actor for Runtime {
     type Error = Error;
-    type Args = Config;
+    type Args = (Config, CancellationToken);
 
-    async fn on_start(config: Config, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let env = Env::new(config.keys);
+    async fn on_start(
+        (config, given_up): Self::Args,
+        slf: ActorRef<Self>,
+    ) -> Result<Self, Self::Error> {
+        let env = Env {
+            given_up,
+            ..Env::new(config.keys)
+        };
 
         env.bus.link(&slf).await;
         env.scheduler.link(&slf).await;
