@@ -236,15 +236,29 @@ impl Netstack {
 
                 if let Err(resp) = resp.send(otherwise) {
                     tracing::debug!(resp = ?resp.0, "response channel closed");
-                    if let Response::TcpStream(command::tcp::stream::Response::Connected {
-                        handle,
-                        ..
-                    }) = resp.0
-                    {
-                        self.abort_tcp(handle);
-                    }
+                    self.close_undelivered(resp.0);
                 }
             }
+        }
+    }
+
+    /// Close the socket a response carries, as no caller got it to close.
+    fn close_undelivered(&mut self, resp: Response) {
+        match resp {
+            Response::TcpStream(command::tcp::stream::Response::Connected { handle, .. })
+            | Response::TcpListen(command::tcp::listen::Response::Accepted { handle, .. }) => {
+                self.abort_tcp(handle);
+            }
+            Response::TcpListen(command::tcp::listen::Response::Listening { handle }) => {
+                self.process_tcp_listen(command::tcp::listen::Command::Close { handle }, None);
+            }
+            Response::Udp(command::udp::Response::Bound { handle, .. }) => {
+                self.process_udp(command::udp::Command::Close, Some(handle));
+            }
+            Response::Raw(command::raw::Response::Opened { handle }) => {
+                self.process_raw(command::raw::Command::Close, Some(handle));
+            }
+            _ => {}
         }
     }
 
@@ -630,6 +644,24 @@ where
     }
 }
 
+impl Drop for Netstack {
+    fn drop(&mut self) {
+        // Each caller still waiting in the queue holds the channel open: it hears that the stack
+        // is gone only as its request is dropped.
+        while let Ok(request) = self.command_rx.try_recv() {
+            self.blocked_commands.push_back(request);
+        }
+        for request in self.blocked_commands.drain(..) {
+            // A writer waits on its queue, not on an answer.
+            if let Command::TcpStream(command::tcp::stream::Command::Drain { queue, .. }) =
+                request.command
+            {
+                queue.drain(|_| Err(()), || None);
+            }
+        }
+    }
+}
+
 fn set_loopback<const N: usize>(ips: &mut heapless::Vec<smoltcp::wire::IpCidr, N>) -> bool {
     if ips.capacity() < 2 {
         return false;
@@ -657,6 +689,8 @@ fn set_loopback<const N: usize>(ips: &mut heapless::Vec<smoltcp::wire::IpCidr, N
 
 #[cfg(test)]
 mod tests {
+    use alloc::sync::Arc;
+
     use super::*;
 
     fn connect(stack: &mut Netstack) -> flume::Receiver<Response> {
@@ -694,5 +728,89 @@ mod tests {
         stack.drain_tcp_closes();
         assert_eq!(stack.socket_set.iter().count(), 0);
         assert!(stack.blocked_commands.is_empty());
+    }
+
+    /// More callers wait than the channel holds, and one writer waits for room.
+    #[test]
+    fn whoever_waits_as_the_stack_is_dropped_hears_that_it_is_gone() {
+        let config = Config {
+            command_channel_capacity: Some(1),
+            ..Default::default()
+        };
+        let mut stack = Netstack::new(config, smoltcp::time::Instant::ZERO);
+        let request = |command: Command| {
+            let (resp, told) = flume::bounded(1);
+            let request = Request {
+                command,
+                handle: None,
+                resp,
+                complete_if_channel_dropped: false,
+            };
+            (request, told)
+        };
+        let bind = || {
+            request(
+                command::udp::Command::Bind {
+                    endpoint: "100.64.0.2:80".parse().unwrap(),
+                }
+                .into(),
+            )
+        };
+
+        let queue = Arc::new(command::tcp::stream::SendQueue::new(1));
+        queue.put(b"a", None);
+        let drain = command::tcp::stream::Command::Drain {
+            queue: queue.clone(),
+            close: false,
+        };
+        stack.blocked_commands.push_back(request(drain.into()).0);
+
+        let sender = stack.command_tx.clone();
+        let (first, first_told) = bind();
+        sender.send(first).unwrap();
+        let (second, second_told) = bind();
+        let mut sending = core::pin::pin!(sender.send_async(second));
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        assert!(sending.as_mut().poll(&mut cx).is_pending());
+
+        drop(stack);
+        assert!(first_told.is_disconnected());
+        assert!(sending.as_mut().poll(&mut cx).is_ready());
+        assert!(second_told.is_disconnected());
+        assert_eq!(queue.put(b"b", None), command::tcp::stream::Put::Failed);
+    }
+
+    /// A caller can go away once its command has begun, too late for the check before it: the
+    /// socket the answer carries is then nobody's.
+    #[test]
+    fn a_socket_whose_answer_finds_no_caller_is_closed() {
+        let local = "100.64.0.2:80".parse().unwrap();
+        let commands: [Command; 3] = [
+            command::udp::Command::Bind { endpoint: local }.into(),
+            command::tcp::listen::Command::Listen {
+                local_endpoint: local,
+            }
+            .into(),
+            command::raw::Command::Open {
+                ip_version: smoltcp::wire::IpVersion::Ipv4,
+                protocol: smoltcp::wire::IpProtocol::Icmp,
+            }
+            .into(),
+        ];
+        for command in commands {
+            let mut stack = Netstack::new(Config::default(), smoltcp::time::Instant::ZERO);
+            let named = alloc::format!("{command:?}");
+            let (resp, told) = flume::bounded(1);
+            drop(told);
+            stack.process_one_cmd(Request {
+                command,
+                handle: None,
+                resp,
+                complete_if_channel_dropped: true,
+            });
+            stack.drain_tcp_closes();
+            assert_eq!(stack.socket_set.iter().count(), 0, "{named}");
+            assert!(stack.tcp_listeners.is_empty(), "{named}");
+        }
     }
 }
